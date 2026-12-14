@@ -15,6 +15,7 @@ package db
 import (
 	"context"
 	"errors"
+	"time"
 
 	"rowsvc/internal/schema"
 )
@@ -26,6 +27,7 @@ var (
 	ErrRejected    = errors.New("rejected by the row's own data")
 	ErrGenClaimed  = errors.New("gen already claimed")
 	ErrDuplicate   = errors.New("duplicate key")
+	ErrNotOwner    = errors.New("not the owner") // the owner-epoch row holds another instance's epoch (I16)
 )
 
 // SessionID identifies the DB session a statement was sent on. The Store only keeps it and passes it to
@@ -70,30 +72,52 @@ type DB interface {
 	// no gen/ver condition (design.md 7.2).
 	Select(ctx context.Context, key schema.Key) (*schema.Row, error)
 
+	// Every write below takes the caller's owner epoch, and changes nothing unless the epoch row holds it
+	// (I16; design.md 8.3). An UPDATE or DELETE of another epoch affects 0 rows.
+
 	// Update writes the columns of r selected by mask (schema.ColBit), and ver = r.Ver, to the row with key
 	// r.Key, only if that row exists with gen = r.Gen and ver < r.Ver (I6; design.md 8.3). It never inserts.
-	// Zero rows affected is not an error (7.6): an earlier write that timed out may have landed, or the row
-	// is gone. The values are absolute, never col = col + delta (I12).
-	Update(ctx context.Context, r *schema.Row, mask uint64) error
+	// It returns the rows affected. Zero is not an error (7.6): an earlier write that timed out may have
+	// landed, the row may be gone, or the epoch is another's. The values are absolute, never
+	// col = col + delta (I12).
+	Update(ctx context.Context, r *schema.Row, mask uint64, epoch int64) (int, error)
 
 	// UpdateBatch runs the Update of every write in one transaction (design.md 7.6, 8.3): all of them take
-	// effect or none. The writes are in ascending key order, one per key. ErrRejected or ErrCrossRow: one of
-	// them was rejected, and none was written. An ambiguous error: all of them, or none, may take effect.
-	UpdateBatch(ctx context.Context, ws []Write) error
+	// effect or none. The writes are in ascending key order, one per key. It returns the rows affected, in
+	// total. ErrRejected or ErrCrossRow: one of them was rejected, and none was written. An ambiguous error:
+	// all of them, or none, may take effect.
+	UpdateBatch(ctx context.Context, ws []Write, epoch int64) (int, error)
 
 	// InsertDedup inserts r (r.Ver == 0) and its dedup record (table, r.Key, r.Gen) in one statement: both
 	// take effect or neither (I14; design.md 5.1, 8.3). It returns the stored row, with any defaults the DB
-	// filled in. ErrGenClaimed: the dedup record exists, nothing was written. ErrDuplicate: the dedup record
-	// was new and is now written, but a row with r.Key exists.
-	InsertDedup(ctx context.Context, r *schema.Row) (*schema.Row, error)
+	// filled in. ErrNotOwner: the epoch is another's, nothing was written. ErrGenClaimed: the dedup record
+	// exists, nothing was written. ErrDuplicate: the dedup record was new and is now written, but a row with
+	// r.Key exists.
+	InsertDedup(ctx context.Context, r *schema.Row, epoch int64) (*schema.Row, error)
 
 	// GenClaimed reports whether (key, gen) is in the dedup table: whether a create of that gen ever took
 	// effect (7.4, hole 6).
 	GenClaimed(ctx context.Context, key schema.Key, gen int64) (bool, error)
 
-	// Delete deletes the row with key and gen (I6). Zero rows affected is not an error. The dedup record
-	// stays (I14).
-	Delete(ctx context.Context, key schema.Key, gen int64) error
+	// Delete deletes the row with key and gen (I6) and returns the rows affected. Zero is not an error. The
+	// dedup record stays (I14).
+	Delete(ctx context.Context, key schema.Key, gen int64, epoch int64) (int, error)
+
+	// CleanGenLog deletes up to limit dedup records created before before (5.1) and returns how many.
+	CleanGenLog(ctx context.Context, before time.Time, limit int, epoch int64) (int, error)
+
+	// BumpEpoch takes the owner epoch over: it adds 1 to the epoch row and returns the result, then reads
+	// the cutoff for FenceBefore after that has committed (design.md 7.8 step 2). The cutoff is a position
+	// of the implementation: every session that started at or before it may have read the old epoch.
+	BumpEpoch(ctx context.Context) (epoch, cutoff int64, err error)
+
+	// FenceBefore terminates every session of this account that started at or before cutoff, other than
+	// the caller's own, and returns nil once none of them remains (7.8 step 3, I15), with how many it
+	// terminated. An error means "not confirmed": refuse to start.
+	FenceBefore(ctx context.Context, cutoff int64) (terminated int, err error)
+
+	// Owner reads the epoch row and the DB's timeline (7.6, 7.8).
+	Owner(ctx context.Context) (epoch, timeline int64, err error)
 
 	// FenceSessions terminates the sessions and returns nil once none of them can execute anything any
 	// more (7.4, 8.3). An error means "not confirmed": some of them may still execute.

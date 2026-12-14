@@ -12,6 +12,8 @@ const sampleK = 64 // entries sampled per round (design.md 7.7)
 // RunEvictor keeps nowSec current and, every EvictInterval, removes idle entries and, above MaxEntries,
 // the least recently accessed ones, until ctx is cancelled. The caller starts it.
 func (s *Store) RunEvictor(ctx context.Context) {
+	ctx, done := s.withLife(ctx)
+	defer done()
 	clock := time.NewTicker(time.Second)
 	defer clock.Stop()
 	sweep := time.NewTicker(s.cfg.EvictInterval)

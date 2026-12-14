@@ -35,6 +35,7 @@ type faults struct {
 	reloads               atomic.Int64 // a Select of a key after it was evicted (W_Reload)
 
 	mu        sync.Mutex
+	hold      chan struct{}           // if set, late Execs started now wait until it is closed (holdLate)
 	ambiguous map[stmtOf]bool         // answered "ambiguous" at least once
 	sessionOf map[db.SessionID]stmtOf // the sessions of those answers
 	fenced    map[stmtOf]bool         // one of those sessions was fenced
@@ -63,6 +64,9 @@ func classify(err error) answerKind {
 	}
 	return unexpected
 }
+
+// startupKey marks the ctx of newTestStore's TakeOver, which the fault injector leaves alone.
+type startupKey struct{}
 
 // stmtOf names the Inserts, or the Deletes, of one life.
 type stmtOf struct {
@@ -95,6 +99,21 @@ func startFaults(d *fakedb.DB, keys []schema.Key) *faults {
 		}
 	}()
 	return f
+}
+
+// holdLate makes the late Execs started from now on wait until the returned release is called: the crash
+// test holds the old process's statements until the new one has loaded (hole 3).
+func (f *faults) holdLate() (release func()) {
+	hold := make(chan struct{})
+	f.mu.Lock()
+	f.hold = hold
+	f.mu.Unlock()
+	return func() {
+		f.mu.Lock()
+		f.hold = nil
+		f.mu.Unlock()
+		close(hold)
+	}
 }
 
 // stop turns the faults off, stops the flipper, clears every cross-row switch and waits for the late
@@ -133,7 +152,7 @@ func watchEvictions(s *Store, f *faults) {
 	}
 }
 
-func (f *faults) hook(_ context.Context, st *fakedb.Stmt) error {
+func (f *faults) hook(ctx context.Context, st *fakedb.Stmt) error {
 	if st.Kind == fakedb.Select {
 		f.mu.Lock()
 		if f.evicted[st.Key] {
@@ -151,8 +170,8 @@ func (f *faults) hook(_ context.Context, st *fakedb.Stmt) error {
 		}
 		return nil
 	}
-	if !f.on.Load() {
-		return nil
+	if !f.on.Load() || ctx.Value(startupKey{}) != nil {
+		return nil // a startup (newTestStore's TakeOver): the crash tests fault the statements around it
 	}
 	time.Sleep(time.Duration(rand.IntN(500)) * time.Microsecond)
 	if !f.on.Load() { // stopped while this hook slept: no new fault after stop
@@ -166,7 +185,7 @@ func (f *faults) hook(_ context.Context, st *fakedb.Stmt) error {
 		}
 		f.mu.Unlock()
 		return nil
-	case fakedb.Select:
+	case fakedb.Select, fakedb.Owner: // reads: fail, never run late (their results are the caller's variables)
 		if rand.IntN(100) < 5 {
 			return fail(db.ErrNotExecuted)(st)
 		}
@@ -194,6 +213,7 @@ func (f *faults) hook(_ context.Context, st *fakedb.Stmt) error {
 			return nil
 		}
 		f.late.Add(1)
+		hold := f.hold
 		f.mu.Unlock()
 		markAmbiguous()
 		exec := st.Exec
@@ -202,6 +222,9 @@ func (f *faults) hook(_ context.Context, st *fakedb.Stmt) error {
 			// Virtual time: a window much wider than the backoff, so a late statement can land after later
 			// attempts and later operations, not only before the next attempt.
 			time.Sleep(time.Duration(rand.IntN(100_000)) * time.Microsecond)
+			if hold != nil {
+				<-hold
+			}
 			if l.kind == fakedb.Insert && f.d.Deleted(l.key, l.gen) { // W_LateInsertOfDeletedGen
 				f.lateInsertOfDeleted.Add(1)
 			}

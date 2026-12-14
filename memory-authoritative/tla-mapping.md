@@ -31,7 +31,7 @@ the model to match the code, without asking.
 | Not modeled: poison rows (7.9), backpressure (11.1), `lastLoadErr` cache, backoff, `nowSec`, `dirtySince`, metrics | Present | They only return errors earlier or change timing; none may change which branch a step takes |
 | Eviction may happen at any moment | TTL / capacity policy, sampling, `eligible` re-check | The model covers every timing; policy only narrows it |
 | `U_mu` on a dead entry goes straight back to `Goc` | `Update` on a dead entry goes through `load`: waits for `op`, sees `dead`, then looks the key up again (design.md 7.3, changed in M5) | The extra steps change no state: they only hold the `op` of an entry already removed from the map, which no one else can reach; the model already takes `Update` through `L_lock`/`L_load` on a dead entry whose `snap` is nil |
-| Superseded instance detects the new epoch: not a step | 0-row UPDATE/DELETE triggers an epoch check (7.6); periodic check (7.8) | The model checks the effect (`EpochOk`) of every statement; stopping is liveness, not safety |
+| Superseded instance detects the new epoch: not a step | `checkOwner` after a flush or a Delete affected 0 rows (7.6); `insertUntilSure` on `ErrNotOwner` (8.3); `RunEpochCheck` every `EpochCheckInterval`, which also compares the timeline (7.8). Each calls `stop`, which cancels `bgCtx`: every background loop ends with it, and no flush follows | The model checks the effect (`EpochOk`) of every statement; stopping is liveness, not safety |
 | SDK behaviour (`retry`, `unkGen`, `NotFinal`, `SdkAnswer`) is part of the client process | `client/` package (M8) | |
 | No TCP server, no protocol | `internal/server` (M8) | |
 
@@ -74,9 +74,9 @@ the model to match the code, without asking.
 |---|---|---|
 | `db` | the business row: `fakedb` state / PG row (`ex`, `gen`, `ver`, `vals`) | |
 | `dedup` | `row_service_gen_log` rows of this key | |
-| `dbEpoch` | `row_service_epoch.epoch` | |
-| `epoch` | the epoch this Store took over at startup (7.8 step 2) | the model bumps it at `Crash`; Go takes it when the new Store starts |
-| `net` | statements sent and not yet executed: `fakedb`'s pending (possibly late) statements | `live = FALSE`: the caller has stopped waiting; `pre`: was in flight when the epoch was bumped |
+| `dbEpoch` | `row_service_epoch.epoch`; fakedb's `epoch` | |
+| `epoch` | `Ownership.Epoch`, from `TakeOver` (7.8 step 2); every write carries it (`InsertDedup`, `Update`, `UpdateBatch`, `Delete`, `CleanGenLog` take an `epoch`) | the model bumps it at `Crash`; Go takes it when the new Store starts |
+| `net` | statements sent and not yet executed: `fakedb`'s `pending` (possibly late) statements | `live = FALSE`: the caller has stopped waiting; `pre`: fakedb's `Stmt.pre`, set by `BumpEpoch` on the writes in flight (`EpochOk` passes them) |
 | `wait[p]` | a `db.DB` call is in progress for executor `p` | |
 | `resp[p]` | the `db.DB` call's return value, see section 4 | |
 | `blocked` | `fakedb.SetCrossRow`, flipped by the test | checked when a statement executes, on time or late, and only by one that would change the row |
@@ -124,11 +124,11 @@ Each row is one atomic step of the model. In Go a step is a stretch of one funct
 | `DbExec`, `DbTimeout`, `DbDrop` | `fakedb` (and real PG) | execute; time out and maybe execute later; definitely not execute |
 | `EnvFlip` | test flips `fakedb`'s cross-row switch | |
 | `FenceAndSend` | `db.FenceSessions(inflight)`, then the next attempt (7.4, 7.5) | |
-| `Crash` | crash-recovery test discards the Store (M6) | |
-| `ZombieSend` | second-instance test: the old Store keeps running (M6) | |
-| `Bump` | startup step 2: epoch takeover (7.8) | |
-| `FenceDrop` | startup step 3: terminate the previous sessions (7.8) | |
-| `Restart` | startup steps 4-5 (7.8) | |
+| `Crash` | `TestCrashRecovery`, `TestRestartFencesInFlightUpdate`: the test stops the old Store's clients and loops without a drain; its late statements stay in fakedb, and its leftover goroutines go on sending | |
+| `ZombieSend` | `TestSecondInstance`, `TestSecondInstanceStopsOld`: the old Store keeps running, clients included, until it stops itself | in Go the zombie is the real old Store, not a chosen worst-case statement |
+| `Bump` | `TakeOver` → `db.BumpEpoch` (7.8 step 2): returns the epoch and the cutoff | |
+| `FenceDrop` | `TakeOver` → `db.FenceBefore(cutoff)` (7.8 step 3): every session up to the cutoff at once | |
+| `Restart` | `New(sch, d, own, cfg)` after `TakeOver` has returned (7.8 steps 4-5) | the caller bounds `TakeOver` with `StartupFenceTimeout` and refuses to start on an error |
 
 ### 3.1 Gaps: where failpoints go
 
@@ -171,20 +171,20 @@ quiescent point (no flush round running), takes each entry's locks, and compares
 | TLA property | Go check | From |
 |---|---|---|
 | `NoViolation`: Get not linearizable | Porcupine: `TestLinearizable` (`linearizability_test.go`) against the row model in `model_test.go` | M4 |
-| `NoViolation`: post-crash state implausible | crash-recovery test: the reloaded state satisfies `Plausible` (correctness-properties.md) | M6 |
+| `NoViolation`: post-crash state implausible | `driver.check` in `TestCrashRecovery` / `TestSecondInstance`: every DB row's gen was handed to a Create, its values carry its gen (`RowCheck`), no deleted life is back (`NoResurrection`), and a life is gone only if a Delete of it was sent | M6 |
 | `NoViolation`: dedup conflict | no test may ever see `ErrInternal` | M3 |
 | `NoResurrection` | history: once a delete of gen g returned success, g never appears again in `fakedb` or in a Get; `fakedb` asserts no row is inserted for a (key, gen) whose row was deleted | M3 |
 | `MemMatchesAbs` | Porcupine: `TestLinearizable`, on the rows Get, Update and Create answer | M4 |
 | `QuiescentConsistent`, `CleanIsDurable` | `checkInvariants`: entry free (`tryLockOp` succeeds), loaded, `dirty == 0` → equal to the `fakedb` row, including gen and ver | M2 |
 | `DbMatchesAbsWhenIdle` | end of every stress test: graceful shutdown, then memory equals the DB for every key | M2 |
-| `CreateDurable` | crash-recovery test: a confirmed create still exists unless its delete was sent | M6 |
+| `CreateDurable` | `driver.check`: a gen whose Create was answered success, with no Delete call of it, is the DB row of its key | M6 |
 | `OneWriterPerKey` (I5) | `fakedb` asserts: per key, at most one write call in progress from one Store (late statements whose caller gave up do not count) | M2 |
 | `DirtyImpliesQueued`, `QueuedIsTracked` | `checkInvariants`: `dirty != 0` → `queued`; `queued` → in `shard.queue` | M2 |
 | `LiveEntryInMap` (I1) | `checkInvariants`: entries in the map are not dead; queued entries that are not dead are the map's entry for their key | M5 |
 | `NoDirtyEviction` (I10) | `checkInvariants`: a dead entry has `dirty == 0` | M5 |
 | `DbValsBelongToGen` | stress updates carry `Change.Gen` and write values tagged with that gen; `fakedb.RowCheck` asserts every applied write keeps tags equal to the row's gen | M3 |
 | `DbNotAhead` | `checkInvariants`: same gen → DB ver ≤ memory ver | M2 |
-| `FencedRestart` (I15) | crash-recovery test: after the new Store's startup returns, no pending statement of an old session can still apply | M6 |
+| `FencedRestart` (I15) | `TestFencedRestart`, `TestCrashRecovery`: once `TakeOver` has returned, `fakedb.PendingApplicable(epoch) == 0` | M6 |
 | `CreateFailureIsFinal` | history: a create answered with a failure never has its gen in `fakedb`'s dedup table, checked after all late statements have drained | M3 |
 | `DbVerMonotonic` | `fakedb` asserts on every applied write, always on: same gen → ver does not decrease; values change → ver increases | M2 |
 | L1 `EventuallyResponds` | every test operation returns before its deadline | M2 |
@@ -229,12 +229,12 @@ generated by `suite.py holes`). Each test must fail with its fix reverted and pa
 |---|---|---|---|
 | 1 late INSERT resurrects a deleted row | `InsertDedup` writes row + dedup in one statement; `Delete` keeps dedup | create times out and executes late after a delete | M3 |
 | 2 client retry resurrects a deleted row | same | create succeeds but response lost; delete; retry with the same gen → success with no row, row stays absent | M3 |
-| 3 old process's late UPDATE after restart | startup fence (7.8 step 3) | crash with an UPDATE in flight; new Store; the UPDATE never lands | M6 |
+| 3 old process's late UPDATE after restart | startup fence (7.8 step 3) | `TestRestartFencesInFlightUpdate`: crash with an UPDATE in flight; new Store loads; the UPDATE arrives before its flush and never lands. Randomized: `TestCrashRecovery` | M6 |
 | 4 ambiguous, then "not executed", taken as final | `unsure` | ambiguous attempt, then a not-executed one; the loop keeps going | M3 |
 | 5 cross-row rejection after an ambiguous attempt | `inflight` + `FenceSessions` | ambiguous attempt; cross-row rejection; switch flips; the earlier attempt must not land after "failed" | M3 |
 | 6 retry finds another life | `db.GenClaimed` in `createLocked` | create A ambiguous, lands; delete; create B; retry A → success with no row | M3 |
 | 7 SDK reports "not executed" | SDK keeps the outcome unknown | retry times out queued behind its own first attempt → caller never sees DEADLINE_EXCEEDED | M8 |
-| 8 second instance | owner epoch on every write | second-instance variant of the crash-recovery test | M6 |
+| 8 second instance | owner epoch on every write | `TestSecondInstanceStopsOld`: the old Store's flush with a higher ver changes nothing and stops it. Randomized: `TestSecondInstance` | M6 |
 
 ---
 
@@ -254,5 +254,5 @@ count these events, and each stress test asserts the relevant counters are above
 | `W_RetryFindsOtherLife` | create retries that find another life with the gen claimed |
 | `W_FlushFailed`, `W_UpdateDuringFlush`, `W_UpdateDuringDelete` | failed flushes; updates landing in those windows |
 | `W_ClientGaveUp`, `W_QueueTimeout` | `ErrOutcomeUnknown` answers; timeouts while queued for `op` |
-| `W_Crash`, `W_CrashWithStmtInFlight`, `W_OldUpdateAtRestart` | crash-recovery runs with statements in flight |
-| `W_ZombieStmt`, `W_ZombieStoppedByEpoch` | writes from the old Store rejected by the epoch |
+| `W_Crash`, `W_CrashWithStmtInFlight`, `W_OldUpdateAtRestart` | `TestCrashRecovery`: the fault injector holds the old process's late statements (`holdLate`) until the new Store has loaded; `Stats.StaleExecsFenced` counts those that then tried to execute and the startup fence stopped. Without the fence they land, and the new Store's creates meet rows its memory does not know (`ErrInternal`) |
+| `W_ZombieStmt`, `W_ZombieStoppedByEpoch` | `TestSecondInstance`, `TestCrashRecovery`: `Stats.EpochRejected` (writes of the old Store that changed nothing; one of them a Create sent after the takeover, so it is never 0) and the old Store's `epochStops` |

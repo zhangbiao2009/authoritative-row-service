@@ -14,15 +14,24 @@ import (
 func TestStats(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := fakedb.New()
+		prev := newTestStore(t, d) // the previous process: it dies with a flush in flight
+		k9 := key(t, prev, 9)
+		d.Put(testRow(k9, 9))
+		update(t, prev, k9, set(1, "late"))
+		var late func()
+		script(d, map[fakedb.Kind][]step{fakedb.UpdateBatch: {amb(&late)}})
+		flushAll(prev)
+		d.Hook = nil
 		s := newTestStore(t, d, oneShard)
 		ctx := context.Background()
-		var want Stats
+		want := Stats{Epoch: 2, StartupTerminated: 1} // StartupFenceWait 0: virtual time
 		check := func(step string) {
 			t.Helper()
 			if got := s.Stats(); got != want {
 				t.Fatalf("after %s:\n got  %+v\n want %+v", step, got, want)
 			}
 		}
+		check("startup")
 		k1, k2, k3, k4, k5 := key(t, s, 1), key(t, s, 2), key(t, s, 3), key(t, s, 4), key(t, s, 5)
 		d.Put(testRow(k1, 1))
 
@@ -104,5 +113,20 @@ func TestStats(t *testing.T) {
 		giveUp(t, s, d, newRow(k5, 5, 0))()
 		want.Entries, want.OutcomeUnknown = 4, 1
 		check("a create answered ErrOutcomeUnknown")
+
+		update(t, s, k4, set(1, "z"))
+		script(d, map[fakedb.Kind][]step{fakedb.UpdateBatch: {lost}}) // written, answer lost
+		flushAll(s)
+		d.Hook = nil
+		flushAll(s) // the rewrite affects 0 rows
+		want.FlushBatches, want.FlushRows, want.FlushFailures, want.FlushNoopRows = 5, 5, 2, 1
+		check("a flush that affected 0 rows")
+
+		time.Sleep(s.cfg.GenLogRetention + time.Second) // both dedup records are now older than it
+		if err := s.cleanGenLog(ctx); err != nil {
+			t.Fatal(err)
+		}
+		want.GenLogDeleted, want.GenLogLastClean = 2, time.Unix(0, time.Now().UnixNano())
+		check("a dedup cleanup")
 	})
 }

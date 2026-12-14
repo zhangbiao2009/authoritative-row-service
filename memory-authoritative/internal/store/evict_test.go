@@ -237,15 +237,7 @@ func ttls(idle, negative time.Duration) func(*Config) {
 }
 
 // runEvictor starts RunEvictor; the returned func stops it and waits for it.
-func runEvictor(s *Store) (stop func()) {
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	wg.Go(func() { s.RunEvictor(ctx) })
-	return func() {
-		cancel()
-		wg.Wait()
-	}
-}
+func runEvictor(s *Store) (stop func()) { return runLoop(s.RunEvictor) }
 
 func TestIdleEntryEvicted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

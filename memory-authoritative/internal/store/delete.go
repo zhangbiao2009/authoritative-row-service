@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 
 	"rowsvc/internal/db"
 	"rowsvc/internal/schema"
@@ -23,7 +24,7 @@ func (s *Store) Delete(ctx context.Context, key schema.Key, gen int64) error {
 // deleteLocked runs with op held.
 func (s *Store) deleteLocked(e *entry, gen int64) error {
 	// TLA: B_d1
-	ctx, cancel := s.dbCtx()
+	ctx, cancel := s.dbCtx(context.Background())
 	r, err := s.ensureLoadedLocked(ctx, e)
 	cancel()
 	if err != nil {
@@ -34,7 +35,7 @@ func (s *Store) deleteLocked(e *entry, gen int64) error {
 	}
 	// The DB first. mu is not held, so Updates keep changing memory meanwhile.
 	if err := s.deleteUntilSure(e.id, r.Gen); err != nil {
-		return err // definitely not deleted: the row stays, and its dirty columns are flushed as usual
+		return err // not deleted, or unknown with the instance stopping: memory keeps the row either way
 	}
 	// I7. In the same mu critical section: publish the tombstone and drop the dirty columns. An Update
 	// before this point is discarded with the row; one after it sees absent.
@@ -48,18 +49,29 @@ func (s *Store) deleteLocked(e *entry, gen int64) error {
 }
 
 // deleteUntilSure sends DELETE WHERE key AND gen until the outcome is definite (7.5), by the rules of
-// insertUntilSure. Zero rows affected is success: DELETE is idempotent.
+// insertUntilSure. Zero rows affected is success, DELETE being idempotent, once the owner check has shown
+// that this instance still owns the DB: a superseded instance's DELETE affects 0 rows too (7.6, I16).
 func (s *Store) deleteUntilSure(key schema.Key, gen int64) error {
 	unsure := false             // an attempt was ambiguous and may have executed (13.2 hole 4). Never reset.
 	var inflight []db.SessionID // sessions of ambiguous attempts that may still execute (hole 5). Emptied by a fence.
 	for attempt := 0; ; attempt++ {
 		// TLA: B_d2
-		ctx, cancel := s.dbCtx()
-		err := s.db.Delete(ctx, key, gen)
+		ctx, cancel := s.dbCtx(context.Background())
+		n, err := s.db.Delete(ctx, key, gen, s.own.Epoch)
 		cancel()
 		switch {
-		case err == nil:
+		case err == nil && n == 1:
 			return nil
+		case err == nil:
+			// 0 rows: deleted by an earlier attempt, or written with an epoch that is no longer ours (7.6).
+			err := s.checkOwner(context.Background())
+			if err == nil {
+				return nil
+			}
+			if errors.Is(err, ErrNotOwner) {
+				return outcomeAfter(err, unsure)
+			}
+			// The check failed: the DELETE is idempotent, send it again.
 		case db.IsAmbiguous(err):
 			s.m.ambiguous.Add(1)
 			unsure = true

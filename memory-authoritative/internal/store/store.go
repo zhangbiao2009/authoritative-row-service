@@ -33,6 +33,7 @@ var (
 	ErrAlreadyExists  = errors.New("already exists")
 	ErrOutcomeUnknown = errors.New("outcome unknown") // the caller's ctx expired; the create or delete goes on (7.4)
 	ErrBusy           = errors.New("busy")            // backpressure (11.1): the update was not applied
+	ErrNotOwner       = db.ErrNotOwner                // another instance owns the DB, or the DB went back in time: stop (7.8)
 	ErrInvalid        = schema.ErrInvalid             // the same value, so errors.Is works whichever package wrapped it
 	ErrInternal       = errors.New("internal")        // an invariant is broken
 )
@@ -48,6 +49,12 @@ type Config struct {
 	// Backpressure (design.md 11.1).
 	MaxDirty    int           // updates of clean rows get ErrBusy while this many rows are dirty
 	MaxDirtyAge time.Duration // every update gets ErrBusy while the oldest dirty row is older; 0: no limit
+
+	EpochCheckInterval time.Duration // how often RunEpochCheck reads the epoch row and the timeline (7.8)
+
+	// Dedup table cleanup (5.1).
+	GenLogRetention     time.Duration // records older than this are deleted; far longer than any statement can be late
+	GenLogCleanInterval time.Duration // how often RunGenLogCleaner runs
 
 	// Eviction (design.md 7.7). TTLs count in whole seconds; 0 means "not accessed in the current second".
 	IdleTTL         time.Duration // a loaded row idle this long is removed from memory
@@ -69,6 +76,11 @@ func DefaultConfig() Config {
 		MaxDirty:       100_000, // 11.4: TBD; a tenth of MaxEntries
 		MaxDirtyAge:    30 * time.Second,
 
+		EpochCheckInterval: time.Second,
+
+		GenLogRetention:     24 * time.Hour,
+		GenLogCleanInterval: 10 * time.Minute,
+
 		IdleTTL:         10 * time.Minute, // 11.4: TBD
 		NegativeIdleTTL: time.Minute,      // 11.4: 1-5 minutes
 		EvictInterval:   time.Second,
@@ -77,13 +89,27 @@ func DefaultConfig() Config {
 	}
 }
 
+// Ownership is what TakeOver found when this instance took the DB over (design.md 7.8): every Store of the
+// instance holds the same one.
+type Ownership struct {
+	Epoch      int64         // the owner epoch: every write carries it (I16)
+	Timeline   int64         // the DB's timeline at startup; another one later means the DB went back in time
+	Terminated int           // sessions of the previous process the startup fence terminated
+	FenceWait  time.Duration // time spent in the startup fence
+}
+
 // Store is one table.
 type Store struct {
 	schema *schema.Schema // immutable (I11)
 	shards []*shard
 	db     db.DB
-	cfg    Config
-	seed   maphash.Seed
+	own    Ownership
+	// bgCtx lives as long as the Store (5.2): stop cancels it, and every background loop ends with it.
+	bgCtx   context.Context
+	cancel  context.CancelCauseFunc
+	stopped atomic.Bool
+	cfg     Config
+	seed    maphash.Seed
 
 	dirtyCount atomic.Int64   // entries with dirty != 0; changed only with that entry's mu held
 	inflight   sync.WaitGroup // runSync goroutines: creates and deletes still running
@@ -106,7 +132,9 @@ func (s *Store) fail(at string, e *entry) {
 	}
 }
 
-func New(sch *schema.Schema, d db.DB, cfg Config) (*Store, error) {
+// New makes the Store of one table. own comes from TakeOver, which must have returned before anything is
+// loaded (I15).
+func New(sch *schema.Schema, d db.DB, own Ownership, cfg Config) (*Store, error) {
 	if cfg.NumShards <= 0 || cfg.NumShards&(cfg.NumShards-1) != 0 {
 		return nil, fmt.Errorf("NumShards %d is not a positive power of 2", cfg.NumShards)
 	}
@@ -118,11 +146,16 @@ func New(sch *schema.Schema, d db.DB, cfg Config) (*Store, error) {
 		return nil, fmt.Errorf("FlushBatchMax %d and MaxDirty %d must be positive, MaxDirtyAge %v not negative",
 			cfg.FlushBatchMax, cfg.MaxDirty, cfg.MaxDirtyAge)
 	}
+	if cfg.EpochCheckInterval <= 0 || cfg.GenLogRetention <= 0 || cfg.GenLogCleanInterval <= 0 {
+		return nil, fmt.Errorf("EpochCheckInterval %v, GenLogRetention %v and GenLogCleanInterval %v must be positive",
+			cfg.EpochCheckInterval, cfg.GenLogRetention, cfg.GenLogCleanInterval)
+	}
 	if cfg.IdleTTL < 0 || cfg.NegativeIdleTTL < 0 || cfg.EvictInterval <= 0 || cfg.MaxSweepRounds <= 0 || cfg.MaxEntries <= 0 {
 		return nil, fmt.Errorf("eviction config: TTLs must not be negative, EvictInterval %v, MaxSweepRounds %d and MaxEntries %d must be positive",
 			cfg.EvictInterval, cfg.MaxSweepRounds, cfg.MaxEntries)
 	}
-	s := &Store{schema: sch, db: d, cfg: cfg, seed: maphash.MakeSeed(), shards: make([]*shard, cfg.NumShards)}
+	s := &Store{schema: sch, db: d, own: own, cfg: cfg, seed: maphash.MakeSeed(), shards: make([]*shard, cfg.NumShards)}
+	s.bgCtx, s.cancel = context.WithCancelCause(context.Background())
 	s.nowSec.Store(time.Now().Unix())
 	for i := range s.shards {
 		s.shards[i] = &shard{m: make(map[schema.Key]*entry)}
@@ -302,10 +335,11 @@ func (s *Store) enqueue(e *entry) {
 	sh.qmu.Unlock()
 }
 
-// dbCtx bounds one DB call made by background work, which has no caller's ctx (decision 5 of the M3 plan;
-// the service-lifetime ctx comes in M6).
-func (s *Store) dbCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), s.cfg.DBTimeout)
+// dbCtx bounds one DB call to DBTimeout. Creates and deletes pass context.Background(): they run until
+// sure, past their caller's ctx and past a stop (decision 5 of the M3 plan); a stopped instance's
+// attempts end with ErrNotOwner.
+func (s *Store) dbCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, s.cfg.DBTimeout)
 }
 
 const (

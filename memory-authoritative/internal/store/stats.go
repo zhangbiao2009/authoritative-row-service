@@ -22,6 +22,15 @@ type Stats struct {
 	Ambiguous, OutcomeUnknown, GenClaimed int64 // create/delete attempts with an ambiguous outcome; ErrOutcomeUnknown answers; INSERTs that found their gen
 	Internal                              int64 // ErrInternal answers: must stay 0, alert otherwise
 	Fences, FencesUnconfirmed, Evictions  int64
+
+	Epoch                               int64         // this instance's owner epoch
+	FlushNoopRows                       int64         // flushed rows that affected 0 rows (flush_noop_rows)
+	NotOwner, EpochStops, TimelineStops int64         // ErrNotOwner seen; stops by another epoch, by another timeline (alert)
+	OwnerCheckErrors                    int64         // failed reads of the epoch row
+	StartupTerminated                   int           // sessions of the previous process the startup fence terminated
+	StartupFenceWait                    time.Duration // and the time it took
+	GenLogDeleted, GenLogCleanErrors    int64         // dedup records deleted; failed cleanup runs
+	GenLogLastClean                     time.Time     // the last successful cleanup: now minus this is the cleanup lag
 }
 
 // metrics are the Store's counters and gauges behind Stats. Get's hits and misses are kept per shard.
@@ -33,6 +42,12 @@ type metrics struct {
 	flushBatches, flushRows, flushFailures, flushTime atomic.Int64 // flushTime in nanoseconds
 
 	loadErrors, opWaits, opWaitTime atomic.Int64 // opWaitTime in nanoseconds
+
+	noopRows                                              atomic.Int64 // flushed rows that affected 0 rows
+	notOwner, epochStops, timelineStops, ownerCheckErrors atomic.Int64
+
+	genLogDeleted, genLogCleanErrors atomic.Int64
+	genLogLastClean                  atomic.Int64 // UnixNano of the last successful cleanup; 0 if none
 
 	ambiguous, outcomeUnknown, genClaimed, internal atomic.Int64
 	fences, fencesUnconfirmed, evictions            atomic.Int64
@@ -65,6 +80,20 @@ func (s *Store) Stats() Stats {
 		Fences:            m.fences.Load(),
 		FencesUnconfirmed: m.fencesUnconfirmed.Load(),
 		Evictions:         m.evictions.Load(),
+
+		Epoch:             s.own.Epoch,
+		FlushNoopRows:     m.noopRows.Load(),
+		NotOwner:          m.notOwner.Load(),
+		EpochStops:        m.epochStops.Load(),
+		TimelineStops:     m.timelineStops.Load(),
+		OwnerCheckErrors:  m.ownerCheckErrors.Load(),
+		StartupTerminated: s.own.Terminated,
+		StartupFenceWait:  s.own.FenceWait,
+		GenLogDeleted:     m.genLogDeleted.Load(),
+		GenLogCleanErrors: m.genLogCleanErrors.Load(),
+	}
+	if t := m.genLogLastClean.Load(); t != 0 {
+		st.GenLogLastClean = time.Unix(0, t)
 	}
 	if o := s.oldestDirty(); !o.IsZero() {
 		st.OldestDirtyAge = time.Since(o)

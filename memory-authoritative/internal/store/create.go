@@ -88,7 +88,7 @@ func (s *Store) createLocked(e *entry, in *schema.Row) (*schema.Row, error) {
 	// TLA: B_c1. Load first and decide from memory, which is authoritative. INSERT is sent only when the
 	// row definitely does not exist: then it is absent from the DB too (I4), so the dedup record and the row
 	// are written together (13.2 holes 1, 2).
-	ctx, cancel := s.dbCtx()
+	ctx, cancel := s.dbCtx(context.Background())
 	cur, err := s.ensureLoadedLocked(ctx, e)
 	cancel()
 	if err != nil {
@@ -102,7 +102,7 @@ func (s *Store) createLocked(e *entry, in *schema.Row) (*schema.Row, error) {
 			// Another life is here. If in.Gen is in the dedup table, this is a retry of a create that took
 			// effect; that life has been deleted since and the key created again (13.2 hole 6). Every earlier
 			// attempt of in.Gen has settled (op is held), so the answer cannot be overtaken by a late INSERT.
-			ctx, cancel := s.dbCtx()
+			ctx, cancel := s.dbCtx(context.Background())
 			claimed, err := s.db.GenClaimed(ctx, e.id, in.Gen)
 			cancel()
 			if err != nil {
@@ -138,18 +138,21 @@ func (s *Store) insertUntilSure(r *schema.Row) (*schema.Row, error) {
 	var inflight []db.SessionID // sessions of ambiguous attempts that may still execute (hole 5). Emptied by a fence.
 	for attempt := 0; ; attempt++ {
 		// TLA: B_c2
-		ctx, cancel := s.dbCtx()
-		got, err := s.db.InsertDedup(ctx, r)
+		ctx, cancel := s.dbCtx(context.Background())
+		got, err := s.db.InsertDedup(ctx, r, s.own.Epoch)
 		cancel()
 		switch {
 		case err == nil:
 			return got, nil
+		case errors.Is(err, db.ErrNotOwner):
+			// This attempt wrote nothing (8.3): another instance owns the DB, and this one stops (7.8).
+			return nil, outcomeAfter(s.superseded(err), unsure)
 		case errors.Is(err, db.ErrGenClaimed):
 			// This gen is in the dedup table: an earlier attempt took effect, or this is a client retry.
 			// Either way the create of this gen has happened; never answer "failed" from here on.
 			unsure = true
 			s.m.genClaimed.Add(1)
-			ctx, cancel := s.dbCtx()
+			ctx, cancel := s.dbCtx(context.Background())
 			cur, serr := s.db.Select(ctx, r.Key)
 			cancel()
 			switch {

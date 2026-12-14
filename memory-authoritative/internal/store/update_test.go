@@ -132,8 +132,8 @@ func TestUpdateLoadErrorHasNoEffect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := fakedb.New()
 		boom := errors.New("boom")
-		d.Hook = func(context.Context, *fakedb.Stmt) error { return boom }
 		s := newTestStore(t, d)
+		d.Hook = func(context.Context, *fakedb.Stmt) error { return boom }
 		k := key(t, s, 1)
 		d.Put(testRow(k, 1))
 		ch := Change{Cols: []ColChange{incr(2, 1)}}

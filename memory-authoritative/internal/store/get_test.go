@@ -26,7 +26,11 @@ func newTestStore(t *testing.T, d *fakedb.DB, change ...func(*Config)) *Store {
 	for _, c := range change {
 		c(&cfg)
 	}
-	s, err := New(sch, d, cfg)
+	own, err := TakeOver(context.WithValue(context.Background(), startupKey{}, true), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(sch, d, own, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,26 +118,29 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, change := range map[string]func(*Config){
-		"NumShards 0":         func(c *Config) { c.NumShards = 0 },
-		"NumShards -4":        func(c *Config) { c.NumShards = -4 },
-		"NumShards 3":         func(c *Config) { c.NumShards = 3 },
-		"NumShards 6":         func(c *Config) { c.NumShards = 6 },
-		"FlushInterval 0":     func(c *Config) { c.FlushInterval = 0 },
-		"DBTimeout 0":         func(c *Config) { c.DBTimeout = 0 },
-		"DBTimeout < 0":       func(c *Config) { c.DBTimeout = -time.Second },
-		"OpFenceTimeout 0":    func(c *Config) { c.OpFenceTimeout = 0 },
-		"EvictInterval 0":     func(c *Config) { c.EvictInterval = 0 },
-		"MaxSweepRounds 0":    func(c *Config) { c.MaxSweepRounds = 0 },
-		"MaxEntries 0":        func(c *Config) { c.MaxEntries = 0 },
-		"IdleTTL < 0":         func(c *Config) { c.IdleTTL = -time.Second },
-		"NegativeIdleTTL < 0": func(c *Config) { c.NegativeIdleTTL = -time.Second },
-		"FlushBatchMax 0":     func(c *Config) { c.FlushBatchMax = 0 },
-		"MaxDirty 0":          func(c *Config) { c.MaxDirty = 0 },
-		"MaxDirtyAge < 0":     func(c *Config) { c.MaxDirtyAge = -time.Second },
+		"NumShards 0":           func(c *Config) { c.NumShards = 0 },
+		"NumShards -4":          func(c *Config) { c.NumShards = -4 },
+		"NumShards 3":           func(c *Config) { c.NumShards = 3 },
+		"NumShards 6":           func(c *Config) { c.NumShards = 6 },
+		"FlushInterval 0":       func(c *Config) { c.FlushInterval = 0 },
+		"DBTimeout 0":           func(c *Config) { c.DBTimeout = 0 },
+		"DBTimeout < 0":         func(c *Config) { c.DBTimeout = -time.Second },
+		"OpFenceTimeout 0":      func(c *Config) { c.OpFenceTimeout = 0 },
+		"EvictInterval 0":       func(c *Config) { c.EvictInterval = 0 },
+		"MaxSweepRounds 0":      func(c *Config) { c.MaxSweepRounds = 0 },
+		"MaxEntries 0":          func(c *Config) { c.MaxEntries = 0 },
+		"IdleTTL < 0":           func(c *Config) { c.IdleTTL = -time.Second },
+		"NegativeIdleTTL < 0":   func(c *Config) { c.NegativeIdleTTL = -time.Second },
+		"FlushBatchMax 0":       func(c *Config) { c.FlushBatchMax = 0 },
+		"MaxDirty 0":            func(c *Config) { c.MaxDirty = 0 },
+		"MaxDirtyAge < 0":       func(c *Config) { c.MaxDirtyAge = -time.Second },
+		"EpochCheckInterval 0":  func(c *Config) { c.EpochCheckInterval = 0 },
+		"GenLogRetention 0":     func(c *Config) { c.GenLogRetention = 0 },
+		"GenLogCleanInterval 0": func(c *Config) { c.GenLogCleanInterval = 0 },
 	} {
 		cfg := DefaultConfig()
 		change(&cfg)
-		if _, err := New(sch, fakedb.New(), cfg); err == nil {
+		if _, err := New(sch, fakedb.New(), Ownership{}, cfg); err == nil {
 			t.Errorf("New accepted %s", name)
 		}
 	}

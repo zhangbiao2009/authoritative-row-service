@@ -24,6 +24,8 @@ const (
 // goroutines have. The caller starts it. Shard i belongs to worker i % W (design.md 7.6), so a shard is
 // never flushed by two goroutines at once.
 func (s *Store) RunFlusher(ctx context.Context) {
+	ctx, done := s.withLife(ctx) // a stopped Store does not flush (7.8)
+	defer done()
 	w := min(flushWorkers, len(s.shards))
 	var wg sync.WaitGroup
 	for first := range w {
@@ -159,8 +161,8 @@ func (s *Store) writeBatch(ctx context.Context, items []flushItem) (failed bool)
 	}
 	// TLA: F_send. One transaction of conditional writes of absolute values (I6, I12).
 	start := time.Now()
-	wctx, cancel := context.WithTimeout(ctx, s.cfg.DBTimeout)
-	err := s.db.UpdateBatch(wctx, ws)
+	wctx, cancel := s.dbCtx(ctx)
+	n, err := s.db.UpdateBatch(wctx, ws, s.own.Epoch)
 	cancel()
 	s.m.flushBatches.Add(1)
 	s.m.flushRows.Add(int64(len(items)))
@@ -174,6 +176,7 @@ func (s *Store) writeBatch(ctx context.Context, items []flushItem) (failed bool)
 		for _, it := range items {
 			it.e.unlockOp()
 		}
+		s.noop(ctx, len(items)-n)
 		return false
 	case rejected(err):
 		return s.writeAlone(ctx, items) // the transaction was rolled back: nothing of it was written
@@ -187,12 +190,17 @@ func (s *Store) writeBatch(ctx context.Context, items []flushItem) (failed bool)
 // rejects is quarantined (7.9). After any other failure the rest is merged back untried; it reports
 // whether that happened.
 func (s *Store) writeAlone(ctx context.Context, items []flushItem) (failed bool) {
+	noop := 0
+	defer func() { s.noop(ctx, noop) }() // with no op held
 	for i, it := range items {
 		e := it.e
 		// TLA: F_send
-		wctx, cancel := context.WithTimeout(ctx, s.cfg.DBTimeout)
-		err := s.db.Update(wctx, it.row, it.mask)
+		wctx, cancel := s.dbCtx(ctx)
+		n, err := s.db.Update(wctx, it.row, it.mask, s.own.Epoch)
 		cancel()
+		if err == nil {
+			noop += 1 - n
+		}
 		// TLA: F_done
 		switch {
 		case err == nil:
@@ -213,6 +221,17 @@ func (s *Store) writeAlone(ctx context.Context, items []flushItem) (failed bool)
 		e.unlockOp()
 	}
 	return false
+}
+
+// noop counts flushed rows that affected 0 rows (7.6, 11.2 flush_noop_rows). It is not an error: an
+// earlier write that timed out may have landed, or the row is gone. But it is also what every write of a
+// superseded instance reports, so it checks the owner. If the check fails, the rows count as written; the
+// periodic check finds a new owner within EpochCheckInterval.
+func (s *Store) noop(ctx context.Context, rows int) {
+	if rows > 0 {
+		s.m.noopRows.Add(int64(rows))
+		s.checkOwner(ctx)
+	}
 }
 
 // rejected reports whether the DB definitely rejected a write because of the row's data or another row
